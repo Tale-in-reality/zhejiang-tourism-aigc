@@ -157,7 +157,7 @@ class AppHandler(BaseHTTPRequestHandler):
                 self._json(200, knowledge.stats())
                 return
             if path == "/api/catalog":
-                payload = get_catalog()
+                payload = get_catalog(orchestrator.settings)
                 payload["entities"] = list_entities()
                 payload["shot_tags"] = SHOT_TAGS
                 self._json(200, payload)
@@ -435,6 +435,9 @@ class AppHandler(BaseHTTPRequestHandler):
                 return
             if path == "/v1/audio/speech" and uses_local_speech(orchestrator.settings):
                 self._local_speech()
+                return
+            if path == "/api/voice-sample":
+                self._json(200, orchestrator.voice_sample(self._read_json()))
                 return
             if path == "/api/previews":
                 body = self._read_json()
@@ -714,7 +717,7 @@ class AppHandler(BaseHTTPRequestHandler):
         return True
 
     def _save_provider_settings(self) -> None:
-        global orchestrator
+        global orchestrator, settings
         try:
             if not 0 < int(self.headers.get("Content-Length", "0")) <= 65_536:
                 raise ValueError("配置数据长度无效")
@@ -740,6 +743,7 @@ class AppHandler(BaseHTTPRequestHandler):
                                 os.environ[name] = value
                         raise
                     orchestrator = replacement
+                    settings = new_settings
                 result = public_settings(orchestrator.settings)
             self._json(200, result)
         except ValueError as exc:

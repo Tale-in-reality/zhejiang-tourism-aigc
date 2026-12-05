@@ -1,17 +1,23 @@
-from __future__ import annotations
+﻿from __future__ import annotations
 
+import asyncio
 import base64
+import inspect
 import json
 import math
 import os
+import socket
 import subprocess
+import threading
 import time
+import urllib.error
 import urllib.request
 import uuid
 from ..services.cost import provider_call, record_response
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from .audio_runtime import AudioRuntimeClient
 
@@ -102,6 +108,11 @@ ENGINE_NARRATION_CHARS_PER_SECOND: dict[str, float] = {
     "doubao": 5.2,
     "qwen": 5.4,
     "mimo": 3.8,
+    # 本地 Seed-TTS（Ark 同协议）与上游豆包共用 5.2 的实测语速；旧名兼容。
+    "seed": 5.0,
+    "seed-tts": 5.0,
+    "ark-tts": 5.0,
+    "kling": 5.0,
 }
 
 
@@ -126,6 +137,67 @@ def mimo_voice_instruction(voice: str) -> str:
     return MIMO_VOICES.get(str(voice or "").strip(), MIMO_VOICES[MIMO_DEFAULT_VOICE])
 
 
+# 豆包 Seed-TTS（TokenDance Ark TTS 网关，支持 seed-tts-2.0 / seed-tts-3.0）。
+SEED_VOICES: dict[str, str] = {
+    "豆包·灵动女声": "zh_female_vv_uranus_bigtts",
+    "豆包·温柔女声": "zh_female_xiaohe_uranus_bigtts",
+    "豆包·清朗男声": "zh_male_m191_uranus_bigtts",
+    "豆包·阳光男声": "zh_male_taocheng_uranus_bigtts",
+}
+SEED_VOICE_CHOICES: tuple[str, ...] = tuple(SEED_VOICES)
+SEED_DEFAULT_VOICE = "豆包·灵动女声"
+
+
+def seed_voice_id(voice: str) -> str:
+    """把工作台音色名映射到 Seed-TTS speaker ID。"""
+    value = str(voice or "").strip()
+    if value in SEED_VOICES:
+        return SEED_VOICES[value]
+    if value.endswith("_bigtts") or value.startswith(("zh_", "en_", "multi_")):
+        return value
+    return SEED_VOICES[SEED_DEFAULT_VOICE]
+
+
+def seed_tts_endpoint(base_url: str) -> str:
+    """支持填网关根地址（.../gateway）、Ark 根地址或完整 TTS 路径。"""
+    clean = str(base_url or "").strip().rstrip("/")
+    if clean.endswith("/tts/unidirectional"):
+        return clean
+    if clean.endswith("/ark/v3"):
+        return f"{clean}/tts/unidirectional"
+    if clean.endswith("/gateway") or "tokendance.space" in clean.lower() and "/ark/" not in clean:
+        return f"{clean}/ark/v3/tts/unidirectional"
+    return f"{clean}/tts/unidirectional"
+
+
+def minimax_tts_endpoint(base_url: str) -> str:
+    """兼容网关根地址（.../gateway）与显式 /minimax/v1 地址。"""
+    clean = str(base_url or "").strip().rstrip("/")
+    if clean.endswith("/t2a_v2"):
+        return clean
+    if clean.endswith("/gateway"):
+        return f"{clean}/minimax/v1/t2a_v2"
+    return f"{clean}/t2a_v2"
+
+
+def effective_minimax_api_key(settings: Any, *, allow_loopback: bool = True) -> str:
+    """MiniMax 优先用自身 KEY；缺省时回落同网关图像/视频 Key（auto 模式跳过本地回环地址）。"""
+    explicit = str(getattr(settings, "minimax_tts_api_key", "") or "").strip()
+    if explicit:
+        return explicit
+    for url_attr, key_attr in (("image_base_url", "image_api_key"), ("video_base_url", "video_api_key")):
+        candidate_key = str(getattr(settings, key_attr, "") or "").strip()
+        if not candidate_key:
+            continue
+        if allow_loopback:
+            return candidate_key
+        candidate_url = str(getattr(settings, url_attr, "") or "").strip()
+        host = (urlsplit(candidate_url).hostname or "").lower() if candidate_url else ""
+        if host not in {"127.0.0.1", "localhost", "::1"}:
+            return candidate_key
+    return ""
+
+
 def minimax_voice_id(voice: str) -> str:
     """把工作台里的中文音色名翻成 MiniMax 的 voice_id。
 
@@ -144,8 +216,13 @@ def minimax_voice_id(voice: str) -> str:
 
 
 def edge_voice_name(voice: str) -> str:
-    """把用户选的音色名翻成 edge 的 ShortName。未知值原样返回。"""
-    return EDGE_VOICES.get(str(voice or "").strip(), str(voice or "").strip())
+    """把用户选的音色名翻成 edge 的 ShortName；跨引擎中文别名按男女声安全回落。"""
+    value = str(voice or "").strip()
+    if value in EDGE_VOICES:
+        return EDGE_VOICES[value]
+    if value in SEED_VOICES or value in MINIMAX_VOICES or (value and not value.isascii()):
+        return EDGE_VOICES["云希·清朗男声"] if "男" in value else EDGE_VOICES["晓晓·温暖女声"]
+    return value
 
 
 # 句读停顿。edge-tts 免费接口不吃 SSML，插停顿只能靠"分句合成 + 句间补静音"。
@@ -249,16 +326,13 @@ class OpenAICompatibleTTSProvider(TTSProvider):
 def _edge_tts_in_process(
     text: str, output_path: Path, voice_name: str, rate_arg: str, pitch_arg: str
 ) -> dict[str, Any]:
-    """没有隔离音频运行时时，直接用主环境的 edge-tts 合成。
+    """没有隔离音频运行时时，直接用主环境的 edge-tts 合成（强制 IPv4 + 重试）。
 
     edge-tts 只是网络请求 + 音频流，不需要 torch/whisper 那套 Python 3.11 环境。
     这条路径存在的意义：隔离环境缺失时，配音不该悄悄降级成 Windows SAPI 的
     机械音——那是用户能一耳朵听出来的质量断层。
     """
     try:
-        import asyncio
-        import threading
-
         import edge_tts
     except ImportError as exc:  # pragma: no cover - 依赖缺失时的兜底提示
         raise RuntimeError(
@@ -266,9 +340,43 @@ def _edge_tts_in_process(
             "或运行 scripts/setup-audio-runtime.ps1"
         ) from exc
 
+    supports_connector = False
+    try:
+        sig = inspect.signature(edge_tts.Communicate)
+        supports_connector = "connector" in sig.parameters
+    except (TypeError, ValueError):
+        supports_connector = False
+
     async def _save() -> None:
-        communicate = edge_tts.Communicate(text, voice_name, rate=rate_arg, pitch=pitch_arg)
-        await communicate.save(str(output_path))
+        if not supports_connector:
+            communicate = edge_tts.Communicate(text, voice_name, rate=rate_arg, pitch=pitch_arg)
+            await communicate.save(str(output_path))
+            return
+        import aiohttp
+
+        last_error: Exception | None = None
+        for attempt in range(1, 5):
+            output_path.unlink(missing_ok=True)
+            try:
+                async with aiohttp.TCPConnector(family=socket.AF_INET) as connector:
+                    communicate = edge_tts.Communicate(
+                        text,
+                        voice_name,
+                        rate=rate_arg,
+                        pitch=pitch_arg,
+                        connector=connector,
+                        connect_timeout=30,
+                        receive_timeout=90,
+                    )
+                    await communicate.save(str(output_path))
+                return
+            except (aiohttp.ClientError, asyncio.TimeoutError, OSError, RuntimeError) as exc:
+                if isinstance(exc, RuntimeError) and str(exc) != "Session is closed":
+                    raise
+                last_error = exc
+                if attempt < 4:
+                    await asyncio.sleep(attempt * 1.2)
+        raise RuntimeError(f"edge-tts network failed after 4 attempts: {last_error}")
 
     def _run() -> None:
         try:
@@ -377,7 +485,7 @@ def generate_minimax_tts(
         "output_format": "hex",
     }
     request = urllib.request.Request(
-        f"{base_url.rstrip('/')}/t2a_v2",
+        minimax_tts_endpoint(base_url),
         data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
         headers={"Content-Type": "application/json", "Authorization": f"Bearer {api_key}"},
         method="POST",
@@ -405,6 +513,104 @@ def generate_minimax_tts(
         "usage_characters": extra.get("usage_characters") or len(text),
         "pitch_semitone": semitone,
         "request_id": payload.get("request_id") or base_resp.get("session_id"),
+    }
+
+
+def _extract_seed_sse_audio(raw_text: str) -> tuple[bytes, dict[str, Any]]:
+    chunks: list[bytes] = []
+    usage: dict[str, Any] = {}
+    for line in raw_text.splitlines():
+        text = line.strip()
+        if not text.startswith("data:"):
+            continue
+        payload_str = text[5:].strip()
+        if not payload_str or payload_str == "[DONE]":
+            continue
+        obj = json.loads(payload_str)
+        code = obj.get("code")
+        if code not in (None, 0, 20000000):
+            raise RuntimeError(f"Seed TTS 失败（{code}）：{obj.get('message') or 'unknown error'}")
+        chunk = obj.get("data")
+        if isinstance(chunk, str) and chunk:
+            chunks.append(base64.b64decode(chunk))
+        if isinstance(obj.get("usage"), dict):
+            usage = obj["usage"]
+    return b"".join(chunks), usage
+
+
+def generate_seed_tts(
+    text: str,
+    output_path: Path,
+    voice: str,
+    rate: float = 1.0,
+    *,
+    base_url: str = "",
+    api_key: str = "",
+    model: str = "seed-tts-2.0",
+) -> dict[str, Any]:
+    """豆包 Seed-TTS（TokenDance Ark TTS /tts/unidirectional SSE 协议）。"""
+    if not text.strip():
+        raise ValueError("speech text cannot be empty")
+    if not base_url or not api_key:
+        raise RuntimeError("Seed TTS 未配置：需要 SEED_TTS_BASE_URL 和 SEED_TTS_API_KEY")
+    speaker = seed_voice_id(voice)
+    speed = min(2.0, max(0.5, float(rate or 1.0)))
+    speech_rate = max(-50, min(100, round((speed - 1.0) * 100)))
+    body = {
+        "user": {"uid": "zhejiang-tourism-aigc"},
+        "req_params": {
+            "text": text,
+            "speaker": speaker,
+            "audio_params": {
+                "format": "mp3",
+                "sample_rate": 24000,
+                "speech_rate": speech_rate,
+            },
+        },
+    }
+    endpoint = seed_tts_endpoint(base_url)
+    request = urllib.request.Request(
+        endpoint,
+        data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
+        headers={
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {api_key}",
+            "X-Api-Resource-Id": model,
+        },
+        method="POST",
+    )
+    with provider_call("audio", "seed-tts", model) as billing:
+        billing["usage"] = {"input_characters": len(text)}
+        try:
+            with urllib.request.urlopen(request, timeout=90) as response:
+                raw_bytes = response.read()
+                content_type = str(response.headers.get("Content-Type") or "").lower()
+                request_id = response.headers.get("x-request-id") or response.headers.get("X-Tt-Logid")
+        except urllib.error.HTTPError as exc:
+            detail = exc.read().decode("utf-8", errors="replace")[:400]
+            raise RuntimeError(f"Seed TTS HTTP {exc.code}：{detail}") from exc
+    if "text/event-stream" in content_type or raw_bytes.lstrip().startswith((b"event:", b"data:")):
+        audio_bytes, usage = _extract_seed_sse_audio(raw_bytes.decode("utf-8", errors="replace"))
+    elif raw_bytes.lstrip().startswith(b"{"):
+        obj = json.loads(raw_bytes.decode("utf-8", errors="replace"))
+        code = obj.get("code")
+        if code not in (None, 0, 20000000):
+            raise RuntimeError(f"Seed TTS 失败（{code}）：{obj.get('message') or 'unknown error'}")
+        encoded = (obj.get("data") or "") if isinstance(obj.get("data"), str) else ""
+        audio_bytes = base64.b64decode(encoded) if encoded else b""
+        usage = obj.get("usage") or {}
+    else:
+        audio_bytes, usage = raw_bytes, {}
+    if len(audio_bytes) < 64:
+        raise RuntimeError("Seed TTS 没有返回有效音频数据")
+    output_path.write_bytes(audio_bytes)
+    return {
+        "path": str(output_path),
+        "provider": "seed-tts",
+        "model": model,
+        "voice_id": speaker,
+        "usage_characters": usage.get("text_words") or len(text),
+        "request_id": request_id,
     }
 
 

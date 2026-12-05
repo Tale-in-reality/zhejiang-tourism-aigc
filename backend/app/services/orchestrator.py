@@ -127,7 +127,13 @@ class Orchestrator:
             "selected": {
                 "llm": self.registry.resolve_name("llm", self.settings.default_provider),
                 "asset": self.registry.resolve_name("asset", self.settings.asset_provider),
-                "tts": self.settings.tts_provider,
+                "tts": (
+                    f"seed-tts ({getattr(self.settings, 'seed_tts_model', 'seed-tts-2.0')})"
+                    if self.settings.tts_provider == "auto"
+                    and getattr(self.settings, "seed_tts_base_url", "")
+                    and getattr(self.settings, "seed_tts_api_key", "")
+                    else self.settings.tts_provider
+                ),
                 "music": self.settings.music_provider,
                 "render": self.registry.resolve_name("render", self.settings.render_provider),
             },
@@ -287,17 +293,24 @@ class Orchestrator:
             )
         except ValueError as exc:
             raise ValueError(str(exc)) from exc
+        knowledge = task.audio.get("knowledge") if isinstance(task.audio, dict) else {}
+        knowledge = knowledge if isinstance(knowledge, dict) else {}
         style_ctx = {
             "task_id": task.id,
             "city": task.input.city,
             "landmark": task.input.landmark,
             "theme": task.input.theme,
+            "culture": task.input.culture,
             "style": task.input.style,
-            "color": "#2d6c63",
-            "accent": "#d6ad60",
+            "color": knowledge.get("color", "#2d6c63"),
+            "accent": knowledge.get("accent", "#d6ad60"),
             "subject_lock": task.input.subject_lock,
             "subject_reference_path": task.input.subject_reference_path,
             "subject_lock_required": bool(task.input.subject_lock),
+            "output_resolution": task.input.output_resolution,
+            **consistency.output_spec(
+                task.input.output_resolution, fallback_size=self.settings.image_size
+            ),
         }
         outcome = self._call_llm_method(
             task,
@@ -382,6 +395,66 @@ class Orchestrator:
         self.start(task_id, "storyboard")
         return {"task_id": task_id, "accepted": True, "from_stage": "storyboard"}
 
+    def voice_sample(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Synthesize a short standalone sample for the brief form.
+
+        创建页还没有任务和脚本，没法走 voice_preview；这里用固定短句让用户
+        在提交前就能听到音色。重复点击会命中 TTS 缓存，不会重复计费。
+        """
+        voice = str(payload.get("voice") or "").strip()
+        if not voice:
+            raise ValueError("请先选择音色")
+        if voice == NO_VOICE:
+            raise ValueError("当前选择无配音，请先选择音色")
+        if voice in {"上传配音音频", "请选择新音色"}:
+            raise ValueError("上传配音音频需要在生成脚本后按镜头绑定，无法提前试听")
+        engine = str(payload.get("voice_engine") or "configured").strip()
+        if engine == "reselect":
+            raise ValueError("原声库已停用，请重新选择音色")
+        text = str(payload.get("text") or "").strip() or "你好，这是当前配音的试听效果。江南的春天，从一滴水开始。"
+        if len(text) > 120:
+            raise ValueError("试听文本不能超过 120 字")
+        try:
+            rate = max(0.5, min(2.0, float(payload.get("voice_rate", 1.0))))
+            pitch = max(-50.0, min(50.0, float(payload.get("voice_pitch", 0.0))))
+            expressiveness = max(0.0, min(1.0, float(payload.get("voice_expressiveness", 0.5))))
+        except (TypeError, ValueError):
+            raise ValueError("语速、音高或语气强度不是有效数字") from None
+        style = str(payload.get("voice_style") or "natural")
+        if style not in {"natural", "warm", "story", "bright", "neutral"}:
+            raise ValueError("未知的配音语气")
+        directory = self.settings.media_dir / "_voice_samples" / new_id("sample")
+        billing_events: list[dict[str, Any]] = []
+
+        def record_sample(event: dict[str, Any]) -> None:
+            billing_events.append({**event, "purpose": "voice_sample"})
+            directory.mkdir(parents=True, exist_ok=True)
+            write_json(directory / "billing.json", {"events": billing_events})
+
+        shot = Shot(id="sample", order=1, duration_sec=10.0, title="试听",
+                    visual_prompt="", narration=text, subtitle=text)
+        with billing_scope(record_sample):
+            result = self.audio_builder.build(
+                "_voice_samples", [shot], voice=voice, rate=rate,
+                pitch=pitch, style=style, expressiveness=expressiveness,
+                force_provider="" if engine == "configured" else engine,
+                target_duration=0, output_dir=directory,
+            )
+        warnings: list[str] = []
+        for trace in result.provider_trace:
+            if trace.get("fallback_errors"):
+                warnings.append(f"默认配音回退到 {trace.get('provider')}：{trace['fallback_errors'][0]}")
+            if pitch and trace.get("provider") in {"windows-system-speech", "openai-compatible-tts", "minimax-tts", "seed-tts"}:
+                warnings.append("当前引擎未应用音高参数。")
+        return {
+            "audio_url": f"/media/_voice_samples/{directory.name}/voice.wav",
+            "duration": result.total_duration,
+            "text": text,
+            "provider": result.event.get("voice_provider"),
+            "model": result.event.get("voice_model"),
+            "warnings": list(dict.fromkeys(warnings)),
+        }
+
     def voice_preview(self, task_id: str, payload: dict[str, Any], *, synthesize: bool) -> dict[str, Any]:
         """Preview unsaved narration in an isolated directory, without editing the task."""
         task = self._load(task_id)
@@ -449,8 +522,10 @@ class Orchestrator:
         warnings = []
         for trace in result.provider_trace:
             if trace.get("fallback_errors"):
-                warnings.append("联网语音失败，本次已使用系统语音，音色与自然度可能不同。")
-            if trace.get("provider") in {"windows-system-speech", "openai-compatible-tts"}:
+                warnings.append(
+                    f"默认配音回退到 {trace.get('provider')}：{trace['fallback_errors'][0]}"
+                )
+            if trace.get("provider") in {"windows-system-speech", "openai-compatible-tts", "minimax-tts", "seed-tts"}:
                 warnings.append("当前引擎未应用音高参数；下方显示的是规划值。")
         if result.total_duration > task.input.duration + 0.05 and not selected_id:
             warnings.append("旁白超过目标时长，请缩短文本或调整语速后再生成视频。")
@@ -854,6 +929,8 @@ class Orchestrator:
             ]
             shot.search_queries = queries[:3]
             applied += 1
+        if applied:
+            self._refresh_storyboard(task)
         event = dict(outcome.get("event") or {})
         event.update({"status": "completed", "applied": applied, "prompt_pairs": pairs})
         self.update(
@@ -1289,7 +1366,8 @@ class Orchestrator:
                 plan = self._plan_shot(task, shot)
                 payload = dict(plan["payload"])
                 payload["visual_prompt"] = (
-                    f"{shot.visual_prompt}\n\n{semantic_qa.regeneration_clause(verdict)}"
+                    f"{shot.visual_prompt}\n\n"
+                    f"{semantic_qa.regeneration_clause(verdict, min_subject_score=min_score)}"
                 )
                 payload["seed_override"] = int(shot.asset_seed or 0) + 7919 * attempt
                 payload["selection_key"] = ""
@@ -1426,13 +1504,18 @@ class Orchestrator:
                     hashes.append(hashlib.file_digest(stream, "sha256").hexdigest())
             else:
                 hashes.append("")
+        modality = (
+            "i2v"
+            if source in FRAME_REQUIRED_PROVIDERS
+            else ("t2v" if source == "ai-t2v" else ("image" if source in {"ai-image", "cloud-t2i"} else "video"))
+        )
         selection = {
             "source": candidates, "city": task.input.city, "landmark": task.input.landmark,
             "style": task.input.style, "size": task.input.output_resolution,
             "image": [self.settings.image_base_url, self.settings.image_model, self.settings.image_size],
             "video": [self.settings.video_base_url, self.settings.video_model, self.settings.video_resolution],
             "entity": payload.get("entity_id"), "shot_tag": payload.get("shot_tag"),
-            "prompt": consistency.compose_prompt(shot.visual_prompt, context, shot=payload, index=shot.order),
+            "prompt": consistency.compose_prompt(shot.visual_prompt, context, shot=payload, index=shot.order, modality=modality),
             "negative": consistency.negative_prompt(context), "anchor": shot.intent_anchors,
             "avoid": shot.must_avoid, "subject_reference": hashes, "title": shot.title,
             "query": payload.get("search_query"), "duration": round(shot.duration_sec, 3),
@@ -1847,6 +1930,19 @@ class Orchestrator:
             if result.cost > 0:
                 audio_event["cost_reported"] = True
             task.trace.events.append(audio_event)
+        fallback_notes = [
+            f"{trace.get('provider')}: {err}"
+            for trace in (result.provider_trace or [])
+            for err in (trace.get("fallback_errors") or [])
+        ]
+        if fallback_notes:
+            self._note_fallback(
+                task,
+                "tts",
+                str(event.get("voice_provider", "none")),
+                True,
+                " | ".join(dict.fromkeys(fallback_notes)),
+            )
         task.audio.pop("subtitle_cues", None)
         task.audio.pop("subtitle_alignment", None)
         align_subtitles(task.audio, self.audio_runtime,
@@ -2077,20 +2173,7 @@ class Orchestrator:
         而生成时 provider 用的是新描述——审核的和发出去的不是同一段。
         这里用与生成完全相同的 compose_prompt 重算，保证预览跟请求一致。
         """
-        knowledge = task.audio.get("knowledge") if isinstance(task.audio, dict) else {}
-        knowledge = knowledge if isinstance(knowledge, dict) else {}
-        style_ctx = {
-            "task_id": task.id,
-            "city": task.input.city,
-            "landmark": task.input.landmark,
-            "theme": task.input.theme,
-            "style": task.input.style,
-            "color": knowledge.get("color", "#2d6c63"),
-            "accent": knowledge.get("accent", "#d6ad60"),
-            "subject_lock": task.input.subject_lock,
-            "subject_reference_path": task.input.subject_reference_path,
-            "subject_lock_required": bool(task.input.subject_lock),
-        }
+        style_ctx = self._asset_style(task)
         composed = detail_service.build_composed_prompts([vars(shot)], style_ctx)
         shot.composed_prompt = composed.get(shot.id, shot.composed_prompt)
 

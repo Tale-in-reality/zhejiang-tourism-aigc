@@ -216,7 +216,7 @@ class TaskInput:
         if not math.isfinite(values["voice_expressiveness"]) or not 0 <= values["voice_expressiveness"] <= 1:
             raise ValueError("语气强度必须在 0 到 1 之间")
         if values["voice_engine"] not in {
-            "configured", "edge", "windows", "upload", "voicebank", "reselect",
+            "configured", "seed", "edge", "windows", "upload", "voicebank", "reselect",
             # TokenDance 网关上的自然语音引擎。新增引擎时必须同步这里，
             # 否则任务保存/确认会被判成"未知的配音来源"。
             "minimax", "minimax-turbo", "doubao", "qwen", "mimo", "kling",
