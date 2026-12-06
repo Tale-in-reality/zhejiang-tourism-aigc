@@ -75,6 +75,9 @@ class Settings:
     )
     minimax_tts_api_key: str = _env("MINIMAX_TTS_API_KEY")
     minimax_tts_model: str = _env("MINIMAX_TTS_MODEL", "minimax-speech-2.8-hd")
+    seed_tts_base_url: str = _env("SEED_TTS_BASE_URL", "https://tokendance.space/gateway")
+    seed_tts_api_key: str = _env("SEED_TTS_API_KEY")
+    seed_tts_model: str = _env("SEED_TTS_MODEL", "seed-tts-2.0")
     doubao_tts_base_url: str = _env(
         "DOUBAO_TTS_BASE_URL", "https://tokendance.space/gateway/ark/v3"
     )

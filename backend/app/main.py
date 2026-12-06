@@ -14,7 +14,7 @@ from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from urllib.parse import parse_qs, unquote, urlparse
+from urllib.parse import parse_qs, quote, unquote, urlparse
 
 from .config import settings
 from .models import TaskInput
@@ -157,7 +157,7 @@ class AppHandler(BaseHTTPRequestHandler):
                 self._json(200, knowledge.stats())
                 return
             if path == "/api/catalog":
-                payload = get_catalog()
+                payload = get_catalog(orchestrator.settings)
                 payload["entities"] = list_entities()
                 payload["shot_tags"] = SHOT_TAGS
                 self._json(200, payload)
@@ -333,11 +333,21 @@ class AppHandler(BaseHTTPRequestHandler):
                 if target is None:
                     self._send(404, b"Not Found", "text/plain; charset=utf-8")
                     return
+                # 中文文件名不能直接塞进 Content-Disposition：
+                # HTTP 头是 latin-1，未编码的非 ASCII 字符会让响应在发 body
+                # 前抛 UnicodeEncodeError（表现为 200 + 0 字节）。用 ASCII
+                # 回退名 + RFC 5987 的 filename* 保留原名。
+                ascii_name = target.name.encode("ascii", "ignore").decode("ascii").strip() or "music.mp3"
                 self._send(
                     200,
                     target.read_bytes(),
                     mimetypes.guess_type(target.name)[0] or "audio/mpeg",
-                    headers={"Content-Disposition": f'inline; filename="{target.name}"'},
+                    headers={
+                        "Content-Disposition": (
+                            f'inline; filename="{ascii_name}"; '
+                            f"filename*=UTF-8''{quote(target.name, safe='')}"
+                        )
+                    },
                 )
                 return
             if path.startswith("/media/"):
@@ -435,6 +445,9 @@ class AppHandler(BaseHTTPRequestHandler):
                 return
             if path == "/v1/audio/speech" and uses_local_speech(orchestrator.settings):
                 self._local_speech()
+                return
+            if path == "/api/voice-sample":
+                self._json(200, orchestrator.voice_sample(self._read_json()))
                 return
             if path == "/api/previews":
                 body = self._read_json()
@@ -714,7 +727,7 @@ class AppHandler(BaseHTTPRequestHandler):
         return True
 
     def _save_provider_settings(self) -> None:
-        global orchestrator
+        global orchestrator, settings
         try:
             if not 0 < int(self.headers.get("Content-Length", "0")) <= 65_536:
                 raise ValueError("配置数据长度无效")
@@ -740,6 +753,7 @@ class AppHandler(BaseHTTPRequestHandler):
                                 os.environ[name] = value
                         raise
                     orchestrator = replacement
+                    settings = new_settings
                 result = public_settings(orchestrator.settings)
             self._json(200, result)
         except ValueError as exc:
